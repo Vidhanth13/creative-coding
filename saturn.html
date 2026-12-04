@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Saturn — Three.js</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas { display: block; }
+  #hint {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%);
+    color: #e6c98a; font: 12px/1.4 system-ui, sans-serif; opacity: .45;
+    letter-spacing: .05em; pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="hint">Eat ass</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// ---- scene / camera / renderer ----------------------------------------
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(
+  45, window.innerWidth/window.innerHeight, 0.1, 2000);
+camera.position.set(0, 10, 34);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+document.body.appendChild(renderer.domElement);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.25;
+controls.minDistance = 14;
+controls.maxDistance = 90;
+
+// shared constants
+const PLANET_R = 6.0;
+const RING_IN  = 7.4;
+const RING_OUT = 13.5;
+const SUN_DIR  = new THREE.Vector3(1.0, 0.35, 0.55).normalize();
+
+// ---- shared GLSL noise (injected into both shaders) -------------------
+const NOISE = /* glsl */`
+vec3 mod289(vec3 x){ return x - floor(x*(1.0/289.0))*289.0; }
+vec2 mod289(vec2 x){ return x - floor(x*(1.0/289.0))*289.0; }
+vec3 permute(vec3 x){ return mod289(((x*34.0)+1.0)*x); }
+float snoise(vec2 v){
+  const vec4 C = vec4(0.211324865405187,0.366025403784439,-0.577350269189626,0.024390243902439);
+  vec2 i=floor(v+dot(v,C.yy)); vec2 x0=v-i+dot(i,C.xx);
+  vec2 i1=(x0.x>x0.y)?vec2(1.0,0.0):vec2(0.0,1.0);
+  vec4 x12=x0.xyxy+C.xxzz; x12.xy-=i1; i=mod289(i);
+  vec3 p=permute(permute(i.y+vec3(0.0,i1.y,1.0))+i.x+vec3(0.0,i1.x,1.0));
+  vec3 m=max(0.5-vec3(dot(x0,x0),dot(x12.xy,x12.xy),dot(x12.zw,x12.zw)),0.0);
+  m=m*m; m=m*m;
+  vec3 x=2.0*fract(p*C.www)-1.0; vec3 h=abs(x)-0.5; vec3 ox=floor(x+0.5); vec3 a0=x-ox;
+  m*=1.79284291400159-0.85373472095314*(a0*a0+h*h);
+  vec3 g; g.x=a0.x*x0.x+h.x*x0.y; g.yz=a0.yz*x12.xz+h.yz*x12.yw;
+  return 130.0*dot(m,g);
+}
+float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<5;i++){ s+=a*snoise(p); p*=2.03; a*=0.5;} return s; }
+`;
+
+// the whole system is tilted like the real Saturn (~26.7°)
+const system = new THREE.Group();
+system.rotation.z = 0.466;
+scene.add(system);
+
+// ---- 1. THE PLANET ----------------------------------------------------
+const planetMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime:    { value: 0 },
+    uSunDir:  { value: SUN_DIR.clone() },
+    uRadius:  { value: PLANET_R },
+  },
+  vertexShader: /* glsl */`
+    varying vec3 vObjPos;
+    varying vec3 vWorldNormal;
+    void main(){
+      vObjPos = position;
+      vWorldNormal = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+    }
+  `,
+  fragmentShader: NOISE + /* glsl */`
+    uniform float uTime; uniform vec3 uSunDir; uniform float uRadius;
+    varying vec3 vObjPos;
+    varying vec3 vWorldNormal;
+    void main(){
+      vec3 p = normalize(vObjPos);
+      float lat = p.y;                      // -1 (south) .. 1 (north)
+      float lon = atan(p.z, p.x);
+
+      // warp the band latitude with turbulence -> swirling belts
+      float turb = fbm(vec2(lon*2.0 + uTime*0.03, lat*5.0)) * 0.08;
+      float band = lat + turb;
+
+      // stripes + noise detail
+      float stripes = sin(band*20.0)*0.5 + 0.5;
+      stripes = mix(stripes, fbm(vec2(band*12.0, lon*1.5))*0.5+0.5, 0.45);
+
+      vec3 cDark  = vec3(0.62, 0.46, 0.26);
+      vec3 cLight = vec3(0.95, 0.86, 0.66);
+      vec3 cAccent= vec3(0.80, 0.60, 0.34);
+      vec3 col = mix(cDark, cLight, stripes);
+      col = mix(col, cAccent, smoothstep(0.72, 0.95, stripes));
+
+      // subtle polar darkening
+      col *= 1.0 - 0.25*smoothstep(0.7, 1.0, abs(lat));
+
+      // sun lighting: day/night terminator
+      vec3 N = normalize(vWorldNormal);
+      float diff = dot(N, normalize(uSunDir));
+      float lit = smoothstep(-0.15, 0.35, diff);   // soft terminator
+      col *= (0.06 + 0.94*lit);
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+const planet = new THREE.Mesh(new THREE.SphereGeometry(PLANET_R, 160, 160), planetMat);
+system.add(planet);
+
+// ---- 2. THE RINGS -----------------------------------------------------
+const ringMat = new THREE.ShaderMaterial({
+  transparent: true,
+  side: THREE.DoubleSide,
+  depthWrite: false,
+  uniforms: {
+    uSunDir:   { value: SUN_DIR.clone() },
+    uInner:    { value: RING_IN },
+    uOuter:    { value: RING_OUT },
+    uPlanetR:  { value: PLANET_R },
+  },
+  vertexShader: /* glsl */`
+    varying float vRad;
+    varying vec3 vWorld;
+    void main(){
+      vRad = length(position.xy);                 // ring lies in local XY
+      vWorld = (modelMatrix * vec4(position,1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+    }
+  `,
+  fragmentShader: NOISE + /* glsl */`
+    uniform vec3 uSunDir; uniform float uInner, uOuter, uPlanetR;
+    varying float vRad;
+    varying vec3 vWorld;
+    void main(){
+      float t = (vRad - uInner)/(uOuter - uInner);   // 0..1 across the rings
+
+      // fine radial banding: many thin ringlets
+      float ringlets = 0.5 + 0.5*sin(vRad*55.0);
+      ringlets = mix(ringlets, fbm(vec2(vRad*8.0, 0.0))*0.5+0.5, 0.5);
+      float density = 0.35 + 0.65*ringlets;
+
+      // the Cassini Division — a real gap ~2/3 out
+      density *= smoothstep(0.0, 0.025, abs(t-0.55));
+      // a fainter inner gap
+      density *= 0.7 + 0.3*smoothstep(0.0, 0.02, abs(t-0.18));
+      // fade the very inner & outer edges
+      density *= smoothstep(0.0, 0.05, t) * smoothstep(1.0, 0.9, t);
+
+      // ring colour: subtle icy tan
+      vec3 col = mix(vec3(0.75,0.66,0.50), vec3(0.90,0.85,0.74), ringlets);
+
+      // planet's shadow falling across the rings
+      vec3 S = normalize(uSunDir);
+      float along = dot(vWorld, S);
+      float perp  = length(vWorld - along*S);
+      float inShadow = (along < 0.0) ? smoothstep(uPlanetR+0.4, uPlanetR-0.4, perp) : 0.0;
+      col *= mix(1.0, 0.18, inShadow);
+
+      // dim the shadowed part a touch in alpha too
+      float alpha = clamp(density, 0.0, 1.0);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `,
+});
+const rings = new THREE.Mesh(new THREE.RingGeometry(RING_IN, RING_OUT, 256, 8), ringMat);
+rings.rotation.x = -Math.PI/2;   // lay flat into the planet's equatorial plane
+system.add(rings);
+
+// ---- 3. STARFIELD -----------------------------------------------------
+const starN = 4000;
+const sp = new Float32Array(starN*3);
+for (let i=0;i<starN;i++){
+  const v = new THREE.Vector3().randomDirection().multiplyScalar(300+Math.random()*500);
+  sp[i*3]=v.x; sp[i*3+1]=v.y; sp[i*3+2]=v.z;
+}
+const starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute('position', new THREE.BufferAttribute(sp,3));
+const stars = new THREE.Points(starGeo,
+  new THREE.PointsMaterial({ color:0xffffff, size:0.7, sizeAttenuation:true }));
+scene.add(stars);
+
+// ---- bloom (subtle) ---------------------------------------------------
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+composer.addPass(new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight), 0.35, 0.6, 0.85));
+
+// ---- animate ----------------------------------------------------------
+const clock = new THREE.Clock();
+function animate(){
+  requestAnimationFrame(animate);
+  const t = clock.getElapsedTime();
+  planetMat.uniforms.uTime.value = t;
+  planet.rotation.y = t * 0.05;     // slow spin
+  stars.rotation.y  = t * 0.0003;
+  controls.update();
+  composer.render();
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth/window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
